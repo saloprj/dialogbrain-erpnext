@@ -6,9 +6,10 @@ Change detection (ruling R5)
 last_message_ts DESC`` without exposing ``is_pinned`` (DialogBrain
 ``threads/list_threads.py``, ``workspace/handlers/thread_search_handler.py``). A pinned,
 unchanged thread can therefore precede changed ones, so the pass never stops early: every
-thread with activity in the window (``since`` = UTC day of ``last_reconcile_at`` - 1 day)
-is checked with one ``messages.read_history {thread_id, limit: PROBE_LIMIT}`` probe. A
-thread needs a sync when
+thread with activity in the window (``since`` = UTC day of ``last_reconcile_at`` -
+:data:`SINCE_MARGIN`; ``search.threads`` takes a day, the time of day is ignored) is checked
+with one ``messages.read_history {thread_id, limit: PROBE_LIMIT}`` probe, unless its
+fingerprint is unchanged (below). A thread needs a sync when
 
 * its ``thread.last_message_ts`` is newer than our newest stored (``db_id``) message, or
 * one of the newest ``PROBE_LIMIT`` messages is not mirrored. This catches a missed message
@@ -17,6 +18,20 @@ thread needs a sync when
 
 Unknown conversations are synced from ``since`` without a probe. ``since`` is never older
 than ``backfill_days`` (a long outage does not page the whole history).
+
+Fingerprints (R16, 10.12.2026): a ``search.threads`` row carries the last message preview,
+the unread count, who wrote last and whether it needs a reply. A thread whose fingerprint is
+the same as on the last successful check is not probed. Fingerprints live in the cache for
+:data:`FINGERPRINT_TTL`, so every thread of the window is still probed about once a day (the
+safety net for two identical previews in a row). A row without any of those fields (an
+older DialogBrain) has no fingerprint and is always probed. Without this, a workspace with
+~1,000 active threads cost ~1,000 probes per pass and DialogBrain answered HTTP 429.
+
+Pacing: every request a pass sends for one thread (probe, read) is followed by
+:data:`REQUEST_PAUSE`, so a full pass is spread out instead of bursts of ~25 requests a second.
+
+Rate limit: an HTTP 429 ends the pass at once (the rest waits for the next one), keeps the
+cursor and is not counted as a failure of the thread that met it.
 
 Cursor and failing threads (ruling R13)
 ---------------------------------------
@@ -42,6 +57,7 @@ completes a reply that did arrive); whatever is still unknown after that success
 marked ``failed`` (conditional write) so the manager can check the chat and resend.
 """
 
+import time
 from datetime import timedelta
 
 import frappe
@@ -71,13 +87,20 @@ from dialogbrain.sync.upsert import _s, find_conversation, rollback_to, to_syste
 RECONCILE_JOB = "dialogbrain.sync.reconcile.reconcile"
 RECONCILE_JOB_ID = "dialogbrain_reconcile"
 PROCESS_JOB = "dialogbrain.sync.processor.process_delivery"
-INTERVALS = {"public": 300, "private": 60}
+# Public mode: webhooks deliver; reconcile is only the safety net for a lost one.
+INTERVALS = {"public": 1800, "private": 60}
 # The cursor is a pass's start, a moment after the tick that enqueued it; without slack the
 # next 60 s tick sees 59.x s and every other minute is skipped.
 TICK_SLACK = 5
 PROBE_LIMIT = 10
 UNCONFIRMED_AFTER = timedelta(minutes=10)
 MAX_THREAD_FAILURES = 5
+FINGERPRINT_TTL = 24 * 3600
+FINGERPRINT_FIELDS = ("last_message_preview", "unread_count", "last_message_is_outgoing", "last_sender", "needs_reply")
+# Margin for DialogBrain's 5-minute result cache and clock skew around midnight UTC.
+SINCE_MARGIN = timedelta(hours=2)
+REQUEST_PAUSE = 0.2  # seconds after each per-thread request
+RETRY_PER_PASS = 50  # failed threads re-read per pass, least recently tried first
 STATUS_TEXT_LENGTH = 1000
 WEBHOOK_MISSING_STATUS = "missing: the DialogBrain webhook was deleted — run Reconnect"
 SETTINGS_FIELDS = (
@@ -193,6 +216,7 @@ class Pass:
 		self.failures = failures  # thread key -> {count, date_from, error, last_at, entry}
 		self.synced = {}  # conversation -> earliest UTC day read in this pass
 		self.handled = set()  # thread keys already dealt with in this pass
+		self.rate_limited = False  # DialogBrain answered 429: stop the pass, keep the cursor
 
 	def skipped(self, key) -> bool:
 		return (self.failures.get(key) or {}).get("count", 0) >= MAX_THREAD_FAILURES
@@ -205,16 +229,23 @@ class Pass:
 			conversation, _ = import_thread(self.client, key, date_from, entry=entry, silent=False)
 		except Exception as exc:  # noqa: BLE001 - recorded per thread (R13)
 			rollback_to(save_point)
-			frappe.log_error(title=f"DialogBrain reconcile: thread {key}")
+			if not _is_rate_limit(exc):
+				frappe.log_error(title=f"DialogBrain reconcile: thread {key}")
 			self.fail(key, date_from, entry, exc)
 			return None
 		finally:
 			commit()
+			time.sleep(REQUEST_PAUSE)
 		self.failures.pop(key, None)
 		self.synced[conversation] = min(date_from, self.synced.get(conversation, date_from))
 		return conversation
 
 	def fail(self, key, date_from, entry, exc):
+		if _is_rate_limit(exc):
+			self.rate_limited = True  # not the thread's fault: its count is left as it was
+			if key in self.failures:
+				self.failures[key]["last_at"] = str(now_datetime())  # rotate: others go first next pass
+			return
 		record = self.failures.get(key) or {}
 		previous = record.get("date_from")
 		self.failures[key] = {
@@ -224,6 +255,32 @@ class Pass:
 			"last_at": str(now_datetime()),
 			"entry": _identity(entry),
 		}
+
+
+def _is_rate_limit(exc) -> bool:
+	return getattr(exc, "status", None) == 429 or "HTTP 429" in str(exc)
+
+
+def _fingerprint(entry) -> "str | None":
+	"""What changes in a ``search.threads`` row when the thread gets a message; None when the
+	row carries none of it (then the thread is always probed)."""
+	entry = entry or {}
+	if not any(field in entry for field in FINGERPRINT_FIELDS):
+		return None
+	return frappe.as_json([entry.get(field) for field in FINGERPRINT_FIELDS], indent=None)
+
+
+def _fingerprint_key(key) -> str:
+	return f"dialogbrain:reconcile:fp:{key}"
+
+
+def _unchanged(key, fingerprint) -> bool:
+	return bool(fingerprint) and frappe.cache().get_value(_fingerprint_key(key)) == fingerprint
+
+
+def _remember(key, fingerprint) -> None:
+	if fingerprint:
+		frappe.cache().set_value(_fingerprint_key(key), fingerprint, expires_in_sec=FINGERPRINT_TTL)
 
 
 def _identity(entry):
@@ -264,51 +321,79 @@ def reconcile() -> None:
 	"""One pass. The cursor (``last_reconcile_at``) advances when the global steps succeed
 	(webhook check, every ``search.threads`` page); a failing thread is recorded in
 	``reconcile_failures`` and retried from its own date on later passes (R13)."""
-	settings = compat.single_values(SETTINGS, [*SETTINGS_FIELDS, "backfill_days", "reconcile_failures"])
+	settings = compat.single_values(
+		SETTINGS, [*SETTINGS_FIELDS, "backfill_days", "reconcile_failures", "reconcile_deep_pending"]
+	)
 	if not settings.connected or _backfill_active(settings.backfill_status):
 		return
 	start = now_datetime()
 	last = get_datetime(settings.last_reconcile_at) if settings.last_reconcile_at else start
 	floor = utc_day(start - timedelta(days=int(settings.backfill_days or DEFAULT_BACKFILL_DAYS)))
-	since = max(utc_day(last - timedelta(days=1)), floor)
+	since = max(utc_day(last - SINCE_MARGIN), floor)
 	client = DialogBrainClient.from_settings()
 	global_ok = True
 
-	deep = False
+	# A deep pass (webhook was paused or deleted) stays pending until one pass reads the whole
+	# window; a pass cut short by HTTP 429 must not lose it.
+	deep = bool(settings.reconcile_deep_pending)
 	if (settings.network_mode or "public") == "public" and settings.webhook_id:
 		try:
-			deep = _ensure_webhook_active(client, settings.webhook_id)
+			if _ensure_webhook_active(client, settings.webhook_id):
+				deep = True
+				set_setting("reconcile_deep_pending", 1)
 		except Exception as exc:  # noqa: BLE001 - recorded; the cursor stays so nothing is skipped
 			global_ok = False
 			set_setting("webhook_status", f"check failed {start}: {error_text(exc)}"[:500])
+			if _is_rate_limit(exc):
+				commit()
+				return  # DialogBrain is throttling us: try again next pass
 			frappe.log_error(title="DialogBrain reconcile: webhook check")
 		commit()
 
 	run = Pass(client, since, deep, _load_failures(settings.reconcile_failures))
 
-	# 1. threads that failed before: retried from their own date, inside the window or not
-	for key, record in list(run.failures.items()):
+	# 1. threads that failed before: retried from their own date, inside the window or not;
+	# at most RETRY_PER_PASS a pass, least recently tried first, so a backlog never blocks
+	# the window scan and one thread that keeps meeting 429 does not block the others
+	retries = 0
+	for key, record in sorted(run.failures.items(), key=lambda item: str(item[1].get("last_at") or "")):
 		run.handled.add(key)
-		if not run.skipped(key):
-			run.import_(key, record.get("date_from") or since, record.get("entry"))
+		if run.rate_limited or run.skipped(key) or retries >= RETRY_PER_PASS:
+			continue  # still handled: the window scan below must not re-probe it this pass
+		retries += 1
+		run.import_(key, record.get("date_from") or since, record.get("entry"))
 
 	# 2. every thread with activity in the window
+	window_read = False
 	try:
 		for entry, _total in iter_threads(client, since):
 			key = _s(entry.get("id")) or _s(entry.get("thread_id"))
+			if run.rate_limited:
+				break
 			if not key or key in run.handled:
 				continue
 			run.handled.add(key)
 			_reconcile_thread(run, key, entry)
-	except Exception:  # noqa: BLE001 - search failed: retry next pass from the same cursor
+		window_read = not run.rate_limited
+	except Exception as exc:  # noqa: BLE001 - search failed: retry next pass from the same cursor
 		global_ok = False
-		frappe.log_error(title="DialogBrain reconcile: search.threads")
+		if _is_rate_limit(exc):
+			run.rate_limited = True
+		else:
+			frappe.log_error(title="DialogBrain reconcile: search.threads")
 
 	# 3. unconfirmed replies (R11)
-	_resolve_unconfirmed(run)
+	if run.rate_limited:
+		global_ok = False  # the rest of the window waits for the next pass
+	else:
+		_resolve_unconfirmed(run)
 
 	set_setting("reconcile_failures", frappe.as_json(run.failures) if run.failures else None)
 	set_setting("reconcile_status", _status_text(run.failures))
+	if deep and window_read:
+		# the whole window was re-read: the deep pass is done even if the webhook check failed,
+		# otherwise a flaky check would keep every later pass deep (the request storm again)
+		set_setting("reconcile_deep_pending", 0)
 	if global_ok:
 		set_setting("last_reconcile_at", start)
 	commit()
@@ -377,17 +462,24 @@ def _probe(client, thread_id, conversation, since) -> "str | None":
 
 def _reconcile_thread(run, key, entry):
 	conversation = find_conversation(key, _s(entry.get("channel_ref")), _s(entry.get("channel_account_id")))
+	fingerprint = _fingerprint(entry)
 	date_from = run.since
 	if conversation and not run.deep:
+		if _unchanged(key, fingerprint):
+			return
 		try:
 			date_from = _probe(run.client, key, conversation, run.since)
+			time.sleep(REQUEST_PAUSE)
 		except Exception as exc:  # noqa: BLE001 - recorded per thread (R13)
-			frappe.log_error(title=f"DialogBrain reconcile: probe {key}")
+			if not _is_rate_limit(exc):
+				frappe.log_error(title=f"DialogBrain reconcile: probe {key}")
 			run.fail(key, run.since, entry, exc)
 			return
 		if date_from is None:
+			_remember(key, fingerprint)
 			return
-	run.import_(key, date_from, entry)
+	if run.import_(key, date_from, entry):
+		_remember(key, fingerprint)
 
 
 # --- unconfirmed replies (R11) ----------------------------------------------------
@@ -428,6 +520,8 @@ def _resolve_unconfirmed(run):
 		if conversation not in oldest_by_conv or sent_at < oldest_by_conv[conversation]:
 			oldest_by_conv[conversation] = sent_at
 	for conversation, oldest in oldest_by_conv.items():
+		if run.rate_limited:
+			break
 		day = utc_day(oldest)
 		if conversation not in run.synced or run.synced[conversation] > day:
 			conv = frappe.db.get_value(

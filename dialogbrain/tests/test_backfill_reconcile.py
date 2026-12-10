@@ -150,6 +150,9 @@ class FakeDialogBrain:
 class TestBackfillReconcile(DialogBrainTestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
+		pause = patch("dialogbrain.sync.reconcile.REQUEST_PAUSE", 0)
+		pause.start()
+		self.addCleanup(pause.stop)
 		for dt in (
 			"DB Message Attachment",
 			"DB Message",
@@ -169,7 +172,10 @@ class TestBackfillReconcile(DialogBrainTestCase):
 			backfill_status="done",
 			webhook_id="9",
 			webhook_status=None,
+			reconcile_failures=None,
+			reconcile_deep_pending=0,
 		)
+		self._forget_fingerprints("1001", "1002", "3101")
 
 	def _settings(self, **values):
 		for key, value in values.items():
@@ -517,6 +523,179 @@ class TestBackfillReconcile(DialogBrainTestCase):
 		self.assertEqual(self._failures(), {})
 		self.assertFalse(self._get("reconcile_status"))
 
+	def _fp_entry(self, tid, preview, unread=0):
+		return _entry(tid) | {
+			"last_message_preview": preview,
+			"unread_count": unread,
+			"last_message_is_outgoing": False,
+			"last_sender": "Client",
+			"needs_reply": True,
+		}
+
+	def _forget_fingerprints(self, *tids):
+		from dialogbrain.sync.reconcile import _fingerprint_key
+
+		for tid in tids:
+			frappe.cache().delete_value(_fingerprint_key(tid))
+
+	def test_reconcile_skips_probe_when_fingerprint_unchanged(self):
+		"""R16: a thread whose search row (preview, unread, last sender) did not change since
+		the last successful check is not probed; a changed row is."""
+		from dialogbrain.sync.reconcile import reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		other = [_hmsg(2, self.now - timedelta(hours=1), "b")]
+		self._store("1001", msgs)
+		self._store("1002", other)
+		fake = FakeDialogBrain([self._fp_entry("1001", "a"), self._fp_entry("1002", "b")], {"1001": msgs, "1002": other})
+		self._run(reconcile, fake)
+		self.assertEqual(len(fake.history_calls("1001")), 1)  # the first pass probes everything
+
+		fake.calls = []
+		fake.messages["1002"] = [*other, _hmsg(3, self.now - timedelta(minutes=1), "new one")]
+		fake.threads = [self._fp_entry("1001", "a"), self._fp_entry("1002", "new one", unread=1)]
+		self._run(reconcile, fake)
+		self.assertEqual(fake.history_calls("1001"), [])  # unchanged: no request at all
+		self.assertTrue(fake.history_calls("1002"))
+		self.assertTrue(frappe.db.exists("DB Message", {"db_id": "3"}))
+
+		fake.calls = []
+		self._run(reconcile, fake)
+		self.assertEqual(fake.tool_calls("messages.read_history"), [])  # nothing changed
+
+	def test_full_pass_pauses_between_thread_requests(self):
+		from dialogbrain.sync.reconcile import reconcile
+
+		one = [_hmsg(1, self.now - timedelta(hours=1), "x")]
+		two = [_hmsg(2, self.now - timedelta(hours=1), "x")]
+		self._store("1001", one)
+		self._store("1002", two)
+		fake = FakeDialogBrain([_entry("1001"), _entry("1002")], {"1001": one, "1002": two})
+		with (
+			patch("dialogbrain.sync.reconcile.REQUEST_PAUSE", 0.2),
+			patch("dialogbrain.sync.reconcile.time.sleep") as sleep,
+		):
+			self._run(reconcile, fake)
+		self.assertEqual([c.args for c in sleep.call_args_list], [(0.2,), (0.2,)])
+
+	def test_reconcile_probes_rows_without_fingerprint_fields(self):
+		"""An older DialogBrain sends rows without preview/unread: every thread is probed."""
+		from dialogbrain.sync.reconcile import FINGERPRINT_FIELDS, reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		self._store("1001", msgs)
+		old_row = {k: v for k, v in _entry("1001").items() if k not in FINGERPRINT_FIELDS}
+		fake = FakeDialogBrain([old_row], {"1001": msgs})
+		self._run(reconcile, fake)
+		fake.calls = []
+		self._run(reconcile, fake)
+		self.assertEqual(len(fake.history_calls("1001")), 1)
+
+	def test_rate_limit_stops_the_pass_without_blaming_threads(self):
+		"""HTTP 429 ends the pass at once, keeps the cursor and is not a thread failure."""
+		from dialogbrain.sync.reconcile import reconcile
+
+		one = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		two = [_hmsg(2, self.now - timedelta(hours=1), "b")]
+		self._store("1001", one)
+		self._store("1002", two)
+		fake = FakeDialogBrain([_entry("1001"), _entry("1002")], {"1001": one, "1002": two})
+		original = fake.execute
+
+		def limited(tool_id, params, thread_id=None):
+			if tool_id == "messages.read_history":
+				fake.calls.append((tool_id, dict(params)))
+				raise DialogBrainError('DialogBrain HTTP 429: {"error":"Rate limit exceeded"}', status=429)
+			return original(tool_id, params, thread_id)
+
+		fake.execute = limited
+		before = get_datetime(self._get("last_reconcile_at"))
+		errors = frappe.db.count("Error Log")
+		self._run(reconcile, fake)
+		self.assertEqual(len(fake.tool_calls("messages.read_history")), 1)  # stopped at the first 429
+		self.assertEqual(get_datetime(self._get("last_reconcile_at")), before)
+		self.assertEqual(self._failures(), {})
+		self.assertEqual(frappe.db.count("Error Log"), errors)
+
+	def test_deep_pass_survives_a_rate_limited_pass(self):
+		"""A paused webhook asks for a deep re-read; a pass cut short by 429 keeps it pending,
+		the next pass (webhook already active again) still reads the window in full."""
+		from dialogbrain.sync.reconcile import reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		self._store("1001", msgs)
+		paused = FakeDialogBrain([_entry("1001")], {"1001": msgs}, webhooks=[])
+		original = paused.execute
+
+		def limited(tool_id, params, thread_id=None):
+			if tool_id == "messages.read_history":
+				raise DialogBrainError("DialogBrain HTTP 429", status=429)
+			return original(tool_id, params, thread_id)
+
+		paused.execute = limited
+		self._run(reconcile, paused)
+		self.assertTrue(self._get("reconcile_deep_pending"))
+
+		active = FakeDialogBrain([_entry("1001")], {"1001": msgs})
+		self._run(reconcile, active)
+		reads = active.history_calls("1001")
+		self.assertTrue(reads and reads[0].get("date_from"))  # full read from since, no probe
+		self.assertFalse(self._get("reconcile_deep_pending"))
+
+	def test_failed_probe_leaves_no_fingerprint(self):
+		from dialogbrain.sync.reconcile import _fingerprint_key, reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		self._store("1001", msgs)
+		fake = FakeDialogBrain([self._fp_entry("1001", "a")], {"1001": msgs}, fail_history={"1001"})
+		self._run(reconcile, fake)
+		self.assertIsNone(frappe.cache().get_value(_fingerprint_key("1001")))
+
+	def test_retries_capped_per_pass_least_recent_first(self):
+		from dialogbrain.sync import reconcile as rc
+
+		failures = {
+			str(2000 + i): {"count": 0, "date_from": _utc_date(self.now), "last_at": f"2026-12-0{1 + i % 9}", "entry": {"id": str(2000 + i)}}
+			for i in range(5)
+		}
+		self._settings(reconcile_failures=frappe.as_json(failures))
+		fake = FakeDialogBrain([], {})
+		with patch.object(rc, "RETRY_PER_PASS", 2):
+			self._run(rc.reconcile, fake)
+		tried = [str(p["thread_id"]) for p in fake.tool_calls("messages.read_history")]
+		self.assertEqual(sorted(set(tried)), ["2000", "2001"])  # the two least recently tried
+
+	def test_deep_flag_cleared_when_window_read_even_if_webhook_check_fails(self):
+		from dialogbrain.sync.reconcile import reconcile
+
+		self._settings(reconcile_deep_pending=1)
+		fake = FakeDialogBrain([], {})
+		fake.list_webhooks = MagicMock(side_effect=DialogBrainError("HTTP 502"))
+		self._run(reconcile, fake)
+		self.assertFalse(self._get("reconcile_deep_pending"))
+
+	def test_patch_forgets_rate_limited_failures(self):
+		from dialogbrain.patches.v0_1.forget_rate_limited_reconcile_failures import execute
+
+		self._settings(
+			reconcile_failures=frappe.as_json(
+				{
+					"1": {
+						"count": 5,
+						"date_from": "2026-11-29",
+						"error": 'DialogBrain HTTP 429: {"error":"Rate limit"}',
+					},
+					"2": {"count": 2, "error": "read_history failed"},
+				}
+			)
+		)
+		execute()
+		failures = self._failures()
+		self.assertEqual(failures["1"]["count"], 0)  # retried again, from its own date
+		self.assertEqual(failures["2"]["count"], 2)
+		execute()  # idempotent
+		self.assertEqual(self._failures(), failures)
+
 	def test_since_clamped_to_backfill_days(self):
 		from dialogbrain.sync.reconcile import reconcile
 
@@ -534,7 +713,7 @@ class TestBackfillReconcile(DialogBrainTestCase):
 			self._run(reconcile, fake)
 			since = fake.tool_calls("search.threads")[0]["since"]
 			self.assertRegex(since, DATE_RE)
-			self.assertEqual(since, _utc_date(last - timedelta(days=1)))
+			self.assertEqual(since, _utc_date(last - timedelta(hours=2)))  # SINCE_MARGIN
 			self.assertEqual(fake.tool_calls("search.threads")[0]["limit"], 50)
 
 	def test_reconcile_pages_search(self):
@@ -734,13 +913,14 @@ class TestBackfillReconcile(DialogBrainTestCase):
 	def test_tick_interval_public_vs_private(self):
 		cases = [
 			("public", 120, False),
-			("public", 301, True),
+			("public", 301, False),  # webhooks deliver: the safety net runs every 30 min
+			("public", 1801, True),
 			("private", 30, False),
 			("private", 61, True),
 			# the scheduler ticks every 60 s and the previous pass started a moment after
 			# its tick: the next tick sees ~59.x s and must not skip a whole minute (live e2e)
 			("private", 58, True),
-			("public", 296, True),
+			("public", 1796, True),
 		]
 		for mode, seconds, expected in cases:
 			self._settings(network_mode=mode, last_reconcile_at=now_datetime() - timedelta(seconds=seconds))
