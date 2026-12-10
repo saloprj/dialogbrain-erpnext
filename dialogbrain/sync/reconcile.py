@@ -100,6 +100,7 @@ FINGERPRINT_FIELDS = ("last_message_preview", "unread_count", "last_message_is_o
 # Margin for DialogBrain's 5-minute result cache and clock skew around midnight UTC.
 SINCE_MARGIN = timedelta(hours=2)
 REQUEST_PAUSE = 0.2  # seconds after each per-thread request
+RETRY_PER_PASS = 50  # failed threads re-read per pass, least recently tried first
 STATUS_TEXT_LENGTH = 1000
 WEBHOOK_MISSING_STATUS = "missing: the DialogBrain webhook was deleted — run Reconnect"
 SETTINGS_FIELDS = (
@@ -226,7 +227,6 @@ class Pass:
 		frappe.db.savepoint(save_point)
 		try:
 			conversation, _ = import_thread(self.client, key, date_from, entry=entry, silent=False)
-			time.sleep(REQUEST_PAUSE)
 		except Exception as exc:  # noqa: BLE001 - recorded per thread (R13)
 			rollback_to(save_point)
 			if not _is_rate_limit(exc):
@@ -235,13 +235,16 @@ class Pass:
 			return None
 		finally:
 			commit()
+			time.sleep(REQUEST_PAUSE)
 		self.failures.pop(key, None)
 		self.synced[conversation] = min(date_from, self.synced.get(conversation, date_from))
 		return conversation
 
 	def fail(self, key, date_from, entry, exc):
 		if _is_rate_limit(exc):
-			self.rate_limited = True  # not the thread's fault: its record is left as it was
+			self.rate_limited = True  # not the thread's fault: its count is left as it was
+			if key in self.failures:
+				self.failures[key]["last_at"] = str(now_datetime())  # rotate: others go first next pass
 			return
 		record = self.failures.get(key) or {}
 		previous = record.get("date_from")
@@ -349,15 +352,19 @@ def reconcile() -> None:
 
 	run = Pass(client, since, deep, _load_failures(settings.reconcile_failures))
 
-	# 1. threads that failed before: retried from their own date, inside the window or not
-	for key, record in list(run.failures.items()):
-		if run.rate_limited:
-			break
+	# 1. threads that failed before: retried from their own date, inside the window or not;
+	# at most RETRY_PER_PASS a pass, least recently tried first, so a backlog never blocks
+	# the window scan and one thread that keeps meeting 429 does not block the others
+	retries = 0
+	for key, record in sorted(run.failures.items(), key=lambda item: str(item[1].get("last_at") or "")):
 		run.handled.add(key)
-		if not run.skipped(key):
-			run.import_(key, record.get("date_from") or since, record.get("entry"))
+		if run.rate_limited or run.skipped(key) or retries >= RETRY_PER_PASS:
+			continue  # still handled: the window scan below must not re-probe it this pass
+		retries += 1
+		run.import_(key, record.get("date_from") or since, record.get("entry"))
 
 	# 2. every thread with activity in the window
+	window_read = False
 	try:
 		for entry, _total in iter_threads(client, since):
 			key = _s(entry.get("id")) or _s(entry.get("thread_id"))
@@ -367,6 +374,7 @@ def reconcile() -> None:
 				continue
 			run.handled.add(key)
 			_reconcile_thread(run, key, entry)
+		window_read = not run.rate_limited
 	except Exception as exc:  # noqa: BLE001 - search failed: retry next pass from the same cursor
 		global_ok = False
 		if _is_rate_limit(exc):
@@ -382,10 +390,12 @@ def reconcile() -> None:
 
 	set_setting("reconcile_failures", frappe.as_json(run.failures) if run.failures else None)
 	set_setting("reconcile_status", _status_text(run.failures))
+	if deep and window_read:
+		# the whole window was re-read: the deep pass is done even if the webhook check failed,
+		# otherwise a flaky check would keep every later pass deep (the request storm again)
+		set_setting("reconcile_deep_pending", 0)
 	if global_ok:
 		set_setting("last_reconcile_at", start)
-		if deep:
-			set_setting("reconcile_deep_pending", 0)
 	commit()
 
 

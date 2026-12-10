@@ -651,6 +651,29 @@ class TestBackfillReconcile(DialogBrainTestCase):
 		self._run(reconcile, fake)
 		self.assertIsNone(frappe.cache().get_value(_fingerprint_key("1001")))
 
+	def test_retries_capped_per_pass_least_recent_first(self):
+		from dialogbrain.sync import reconcile as rc
+
+		failures = {
+			str(2000 + i): {"count": 0, "date_from": _utc_date(self.now), "last_at": f"2026-12-0{1 + i % 9}", "entry": {"id": str(2000 + i)}}
+			for i in range(5)
+		}
+		self._settings(reconcile_failures=frappe.as_json(failures))
+		fake = FakeDialogBrain([], {})
+		with patch.object(rc, "RETRY_PER_PASS", 2):
+			self._run(rc.reconcile, fake)
+		tried = [str(p["thread_id"]) for p in fake.tool_calls("messages.read_history")]
+		self.assertEqual(sorted(set(tried)), ["2000", "2001"])  # the two least recently tried
+
+	def test_deep_flag_cleared_when_window_read_even_if_webhook_check_fails(self):
+		from dialogbrain.sync.reconcile import reconcile
+
+		self._settings(reconcile_deep_pending=1)
+		fake = FakeDialogBrain([], {})
+		fake.list_webhooks = MagicMock(side_effect=DialogBrainError("HTTP 502"))
+		self._run(reconcile, fake)
+		self.assertFalse(self._get("reconcile_deep_pending"))
+
 	def test_patch_forgets_rate_limited_failures(self):
 		from dialogbrain.patches.v0_1.forget_rate_limited_reconcile_failures import execute
 
