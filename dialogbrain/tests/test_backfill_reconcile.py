@@ -173,6 +173,7 @@ class TestBackfillReconcile(DialogBrainTestCase):
 			webhook_id="9",
 			webhook_status=None,
 			reconcile_failures=None,
+			reconcile_deep_pending=0,
 		)
 		self._forget_fingerprints("1001", "1002", "3101")
 
@@ -616,21 +617,61 @@ class TestBackfillReconcile(DialogBrainTestCase):
 		self.assertEqual(self._failures(), {})
 		self.assertEqual(frappe.db.count("Error Log"), errors)
 
+	def test_deep_pass_survives_a_rate_limited_pass(self):
+		"""A paused webhook asks for a deep re-read; a pass cut short by 429 keeps it pending,
+		the next pass (webhook already active again) still reads the window in full."""
+		from dialogbrain.sync.reconcile import reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		self._store("1001", msgs)
+		paused = FakeDialogBrain([_entry("1001")], {"1001": msgs}, webhooks=[])
+		original = paused.execute
+
+		def limited(tool_id, params, thread_id=None):
+			if tool_id == "messages.read_history":
+				raise DialogBrainError("DialogBrain HTTP 429", status=429)
+			return original(tool_id, params, thread_id)
+
+		paused.execute = limited
+		self._run(reconcile, paused)
+		self.assertTrue(self._get("reconcile_deep_pending"))
+
+		active = FakeDialogBrain([_entry("1001")], {"1001": msgs})
+		self._run(reconcile, active)
+		reads = active.history_calls("1001")
+		self.assertTrue(reads and reads[0].get("date_from"))  # full read from since, no probe
+		self.assertFalse(self._get("reconcile_deep_pending"))
+
+	def test_failed_probe_leaves_no_fingerprint(self):
+		from dialogbrain.sync.reconcile import _fingerprint_key, reconcile
+
+		msgs = [_hmsg(1, self.now - timedelta(hours=1), "a")]
+		self._store("1001", msgs)
+		fake = FakeDialogBrain([self._fp_entry("1001", "a")], {"1001": msgs}, fail_history={"1001"})
+		self._run(reconcile, fake)
+		self.assertIsNone(frappe.cache().get_value(_fingerprint_key("1001")))
+
 	def test_patch_forgets_rate_limited_failures(self):
 		from dialogbrain.patches.v0_1.forget_rate_limited_reconcile_failures import execute
 
 		self._settings(
 			reconcile_failures=frappe.as_json(
 				{
-					"1": {"count": 5, "error": 'DialogBrain HTTP 429: {"error":"Rate limit"}'},
+					"1": {
+						"count": 5,
+						"date_from": "2026-11-29",
+						"error": 'DialogBrain HTTP 429: {"error":"Rate limit"}',
+					},
 					"2": {"count": 2, "error": "read_history failed"},
 				}
 			)
 		)
 		execute()
-		self.assertEqual(list(self._failures()), ["2"])
+		failures = self._failures()
+		self.assertEqual(failures["1"]["count"], 0)  # retried again, from its own date
+		self.assertEqual(failures["2"]["count"], 2)
 		execute()  # idempotent
-		self.assertEqual(list(self._failures()), ["2"])
+		self.assertEqual(self._failures(), failures)
 
 	def test_since_clamped_to_backfill_days(self):
 		from dialogbrain.sync.reconcile import reconcile

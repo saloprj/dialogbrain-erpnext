@@ -318,7 +318,9 @@ def reconcile() -> None:
 	"""One pass. The cursor (``last_reconcile_at``) advances when the global steps succeed
 	(webhook check, every ``search.threads`` page); a failing thread is recorded in
 	``reconcile_failures`` and retried from its own date on later passes (R13)."""
-	settings = compat.single_values(SETTINGS, [*SETTINGS_FIELDS, "backfill_days", "reconcile_failures"])
+	settings = compat.single_values(
+		SETTINGS, [*SETTINGS_FIELDS, "backfill_days", "reconcile_failures", "reconcile_deep_pending"]
+	)
 	if not settings.connected or _backfill_active(settings.backfill_status):
 		return
 	start = now_datetime()
@@ -328,13 +330,20 @@ def reconcile() -> None:
 	client = DialogBrainClient.from_settings()
 	global_ok = True
 
-	deep = False
+	# A deep pass (webhook was paused or deleted) stays pending until one pass reads the whole
+	# window; a pass cut short by HTTP 429 must not lose it.
+	deep = bool(settings.reconcile_deep_pending)
 	if (settings.network_mode or "public") == "public" and settings.webhook_id:
 		try:
-			deep = _ensure_webhook_active(client, settings.webhook_id)
+			if _ensure_webhook_active(client, settings.webhook_id):
+				deep = True
+				set_setting("reconcile_deep_pending", 1)
 		except Exception as exc:  # noqa: BLE001 - recorded; the cursor stays so nothing is skipped
 			global_ok = False
 			set_setting("webhook_status", f"check failed {start}: {error_text(exc)}"[:500])
+			if _is_rate_limit(exc):
+				commit()
+				return  # DialogBrain is throttling us: try again next pass
 			frappe.log_error(title="DialogBrain reconcile: webhook check")
 		commit()
 
@@ -375,6 +384,8 @@ def reconcile() -> None:
 	set_setting("reconcile_status", _status_text(run.failures))
 	if global_ok:
 		set_setting("last_reconcile_at", start)
+		if deep:
+			set_setting("reconcile_deep_pending", 0)
 	commit()
 
 
@@ -499,6 +510,8 @@ def _resolve_unconfirmed(run):
 		if conversation not in oldest_by_conv or sent_at < oldest_by_conv[conversation]:
 			oldest_by_conv[conversation] = sent_at
 	for conversation, oldest in oldest_by_conv.items():
+		if run.rate_limited:
+			break
 		day = utc_day(oldest)
 		if conversation not in run.synced or run.synced[conversation] > day:
 			conv = frappe.db.get_value(
